@@ -608,6 +608,33 @@ static void rx_callback(struct libusb_transfer * const transfer){
   int16_t const * const samples = (int16_t *)transfer->buffer;
   float * const wptr = frontend->in.input_write_pointer.r;
   int const sampcount = size / sizeof(int16_t);
+
+  // Guard against writing past the mirrored input buffer's actual capacity.
+  // write_rfilter() below performs the equivalent check, but only AFTER this
+  // function has already written sampcount floats directly into wptr - by
+  // then it's too late to prevent the overrun, and write_rfilter()'s return
+  // value is discarded by the caller anyway. A backlogged FFT thread (wcnt
+  // already high from prior unexecuted input) combined with a large USB
+  // transfer can make this loop write past frontend->in's actual buffer,
+  // corrupting adjacent heap memory - which then manifests later as an
+  // unrelated SIGSEGV/GPF elsewhere, not at the point of corruption. Drop
+  // this transfer's contribution to the FFT feed rather than overrun it;
+  // the transfer is still resubmitted so USB streaming isn't interrupted.
+  if(sizeof(float) * (frontend->in.wcnt + (size_t)sampcount) >= frontend->in.input_buffer_size){
+    static int64_t last_overrun_log;
+    sdr->failure_count++;
+    if(now - last_overrun_log > BILLION){ // rate-limit to once/sec
+      fprintf(stderr,"rx888: dropping %d samples, FFT input buffer would overflow (wcnt=%d)\n",
+	      sampcount,frontend->in.wcnt);
+      last_overrun_log = now;
+    }
+    if(!Stop_transfers){
+      if(libusb_submit_transfer(transfer) == 0)
+        sdr->xfers_in_progress++;
+    }
+    return;
+  }
+
   if(sdr->randomizer){
     double delta_sum = 0;
     for(int i=0; i < sampcount; i++){
